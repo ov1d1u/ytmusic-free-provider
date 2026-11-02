@@ -486,7 +486,11 @@ editorial playlists (the `RDCLAK5uy_...` lists commonly shown under “Featured
 playlists for you”). It keeps an Art Track, prefers a verified Art Track
 counterpart, and otherwise searches the Songs catalogue. A missing type is
 verified against the watch-queue entry with the exact same video id; the first
-queue item is never trusted blindly. Music videos and uploads are removed when
+queue item is never trusted blindly. Verifications run concurrently — a track's
+original and counterpart are checked together, and its matching search
+candidates in parallel, bounded per track and across tracks — so a playlist
+returns after its slowest single lookup rather than the sum of them. Music
+videos and uploads are removed when
 no confident Art Track can be found, and several inputs that resolve to the
 same Art Track are deduplicated. Durations are deliberately not compared
 because a video may contain an intro or extra scenes. Explicitly pasted video

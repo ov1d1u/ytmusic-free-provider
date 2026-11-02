@@ -321,6 +321,118 @@ def test_resolution_concurrency_is_bounded(provider):
     assert maximum == ytm.AUDIO_REPLACEMENT_CONCURRENCY
 
 
+def test_one_tracks_candidates_are_verified_concurrently(provider):
+    """A track's matching candidates are checked in parallel, not in series."""
+    client = MagicMock()
+    active = 0
+    maximum = 0
+    lock = threading.Lock()
+
+    def _watch(*args, **kwargs):
+        nonlocal active, maximum
+        with lock:
+            active += 1
+            maximum = max(maximum, active)
+        time.sleep(0.03)
+        with lock:
+            active -= 1
+        return {"tracks": []}
+
+    client.search.return_value = [
+        _audio(f"candidate{i}", video_type=None)
+        for i in range(ytm.AUDIO_REPLACEMENT_VERIFY_LIMIT)
+    ]
+    client.get_watch_playlist.side_effect = _watch
+    provider._ytmusic = client
+
+    assert asyncio.run(provider._resolve_preferred_audio(_track())) is None
+    assert maximum == ytm.AUDIO_REPLACEMENT_VERIFY_LIMIT
+
+
+def test_original_and_counterpart_lookups_overlap(provider):
+    """The original and its counterpart are independent, so they check together."""
+    client = MagicMock()
+    active = 0
+    maximum = 0
+    lock = threading.Lock()
+
+    def _watch(*args, **kwargs):
+        nonlocal active, maximum
+        with lock:
+            active += 1
+            maximum = max(maximum, active)
+        time.sleep(0.03)
+        with lock:
+            active -= 1
+        return {"tracks": []}
+
+    client.get_watch_playlist.side_effect = _watch
+    client.search.return_value = []
+    provider._ytmusic = client
+    original = _track(
+        video_type=None, counterpart=_audio("counterpart1", video_type=None)
+    )
+
+    assert asyncio.run(provider._resolve_preferred_audio(original)) is None
+    assert maximum == 2
+
+
+def test_first_verified_candidate_in_search_order_wins(provider):
+    """When several candidates verify, the earliest in search order is used."""
+    client = MagicMock()
+    client.search.return_value = [
+        _audio("audio-first", video_type=None),
+        _audio("audio-second", video_type=None),
+    ]
+
+    def _watch(videoId, limit):  # noqa: A002, N803 - mirrors the ytmusicapi kwargs
+        return {"tracks": [_audio(videoId)]}
+
+    client.get_watch_playlist.side_effect = _watch
+    provider._ytmusic = client
+
+    resolved = asyncio.run(provider._resolve_preferred_audio(_track()))
+
+    assert resolved["videoId"] == "audio-first"
+
+
+def test_a_failed_candidate_does_not_block_a_later_match(provider):
+    """Parallel verification must not skip the candidates behind a failure."""
+    client = MagicMock()
+    client.search.return_value = [
+        _audio("audio-fails", video_type=None),
+        _audio("audio-wins", video_type=None),
+    ]
+
+    def _watch(videoId, limit):  # noqa: A002, N803 - mirrors the ytmusicapi kwargs
+        if videoId == "audio-fails":
+            return {"tracks": []}
+        return {"tracks": [_audio(videoId)]}
+
+    client.get_watch_playlist.side_effect = _watch
+    provider._ytmusic = client
+
+    resolved = asyncio.run(provider._resolve_preferred_audio(_track()))
+
+    assert resolved["videoId"] == "audio-wins"
+
+
+def test_candidate_lookup_errors_are_not_negative_cached(provider):
+    client = MagicMock()
+    client.search.return_value = [_audio("candidate0", video_type=None)]
+    client.get_watch_playlist.side_effect = [
+        RuntimeError("temporary"),
+        {"tracks": [_audio("candidate0")]},
+    ]
+    provider._ytmusic = client
+    original = _track()
+
+    assert asyncio.run(provider._resolve_preferred_audio(original)) is None
+    resolved = asyncio.run(provider._resolve_preferred_audio(original))
+    assert resolved["videoId"] == "candidate0"
+    assert client.get_watch_playlist.call_count == 2
+
+
 def test_batch_deduplicates_after_two_sources_resolve_to_one_atv(provider):
     client = MagicMock()
     client.search.return_value = [_audio()]

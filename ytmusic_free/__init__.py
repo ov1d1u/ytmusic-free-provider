@@ -1879,19 +1879,20 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 return verified, verified is not None or not error
 
             # Songs search results often omit videoType. Verify the original
-            # itself first, otherwise an actual Art Track would be excluded
-            # from the fallback search merely because it has the same id.
+            # itself, otherwise an actual Art Track would be excluded from the
+            # fallback search merely because it has the same id. The original
+            # and its counterpart are independent lookups, so they run
+            # concurrently; gather preserves the submission order, so the
+            # original still wins when both verify.
+            checks = []
             if not original.get("videoType"):
-                verified, error = await self._verified_atv_candidate(
-                    original, allow_unavailable=True
+                checks.append(
+                    self._verified_atv_candidate(original, allow_unavailable=True)
                 )
-                had_error |= error
-                if verified is not None:
-                    return verified, True
-
             counterpart = original.get("counterpart")
             if isinstance(counterpart, dict) and counterpart.get("videoId"):
-                verified, error = await self._verified_atv_candidate(counterpart)
+                checks.append(self._verified_atv_candidate(counterpart))
+            for verified, error in await asyncio.gather(*checks):
                 had_error |= error
                 if verified is not None:
                     return verified, True
@@ -1922,7 +1923,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
                 self.logger.debug("ATV search failed for %s: %s", original_id, err)
                 return None, False
 
-            checked = 0
+            eligible: list[dict[str, Any]] = []
             title_key = _audio_text_key(title)
             for candidate in (candidates or [])[:AUDIO_REPLACEMENT_SEARCH_LIMIT]:
                 if not isinstance(candidate, dict):
@@ -1944,14 +1945,20 @@ class YoutubeMusicFreeProvider(MusicProvider):
                     or source_names.intersection(candidate_names)
                 ):
                     continue
+                eligible.append(candidate)
+                if len(eligible) >= AUDIO_REPLACEMENT_VERIFY_LIMIT:
+                    break
 
-                checked += 1
-                verified, error = await self._verified_atv_candidate(candidate)
+            # Each verification costs at most one watch-queue read and the
+            # candidates are independent, so they run concurrently. gather
+            # preserves the search order, so the first verified candidate in
+            # that order still wins, exactly as the serial early-exit did.
+            for verified, error in await asyncio.gather(
+                *(self._verified_atv_candidate(candidate) for candidate in eligible)
+            ):
                 had_error |= error
                 if verified is not None:
                     return verified, True
-                if checked >= AUDIO_REPLACEMENT_VERIFY_LIMIT:
-                    break
             return None, not had_error
 
     async def _resolve_preferred_audio(
