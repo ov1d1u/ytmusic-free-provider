@@ -315,7 +315,9 @@ def test_editorial_playlists_keep_the_ordinary_path(provider):
 
     tracks = asyncio.run(provider.get_playlist_tracks(EDITORIAL_ID))
 
-    mock.get_watch_playlist.assert_not_called()
+    # The watch queue may be read for counterpart hints, but never as the
+    # track list: nothing from it may appear in the result.
+    assert "vid_watch" not in {t.item_id for t in tracks}
     assert len(tracks) == 150, "the full playlist must survive, not a queue's worth"
     assert mock.get_playlist.call_args.kwargs["limit"] is None
 

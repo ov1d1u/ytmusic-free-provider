@@ -488,8 +488,14 @@ counterpart, and otherwise searches the Songs catalogue. A missing type is
 verified against the watch-queue entry with the exact same video id; the first
 queue item is never trusted blindly. Verifications run concurrently — a track's
 original and counterpart are checked together, and its matching search
-candidates in parallel, bounded per track and across tracks — so a playlist
-returns after its slowest single lookup rather than the sum of them. Music
+candidates in parallel, with at most eight YouTube requests in flight on the
+provider's own small thread pool — so a playlist returns after its slowest
+single lookup rather than the sum of them. Editorial playlists don't list
+counterparts, so the provider also reads the same playlist's watch queue
+alongside it and borrows each music video's counterpart from the entry with the
+exact same video id; only tracks beyond that queue (about 100) still need a
+search. Results, including "no Art Track", are kept for a day in memory and in
+Music Assistant's cache, so a restart doesn't repeat the lookups. Music
 videos and uploads are removed when
 no confident Art Track can be found, and several inputs that resolve to the
 same Art Track are deduplicated. Durations are deliberately not compared
