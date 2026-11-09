@@ -632,4 +632,167 @@ def test_featured_editorial_playlist_keeps_full_playlist_endpoint(provider):
     client.get_playlist.assert_called_once_with(
         "RDCLAK5uy_k6PkYWus1Mt-aKrbb0Ne8SkA2BgAk1Yy4", limit=None
     )
-    client.get_watch_playlist.assert_not_called()
+    # The watch queue is read once, for counterpart hints only; typed ATV
+    # items never trigger a per-track verification.
+    client.get_watch_playlist.assert_called_once_with(
+        playlistId="RDCLAK5uy_k6PkYWus1Mt-aKrbb0Ne8SkA2BgAk1Yy4",
+        limit=ytm.RADIO_PLAYLIST_LIMIT,
+    )
+    client.search.assert_not_called()
+
+
+EDITORIAL = "RDCLAK5uy_k6PkYWus1Mt-aKrbb0Ne8SkA2BgAk1Yy4"
+
+
+def test_editorial_watch_hints_supply_counterparts_without_search(provider):
+    """A same-id watch entry's counterpart replaces the per-track search."""
+    client = MagicMock()
+    client.get_playlist.return_value = {
+        "trackCount": 2,
+        "tracks": [_track("video000001"), _track("video000002")],
+    }
+    client.get_watch_playlist.return_value = {
+        "tracks": [
+            _track("video000001", counterpart=_audio("audio000001")),
+            # A different id's counterpart must never be borrowed.
+            _track("unrelated01", counterpart=_audio("audio000099")),
+        ]
+    }
+    client.search.return_value = []
+    provider._ytmusic = client
+
+    tracks = asyncio.run(provider.get_playlist_tracks(EDITORIAL))
+
+    assert [track.item_id for track in tracks] == ["audio000001"]
+    # Only the track without a hint fell back to the Songs search.
+    assert client.search.call_count == 1
+    client.get_watch_playlist.assert_called_once()
+
+
+def test_editorial_watch_hint_failure_keeps_the_search_path(provider):
+    client = MagicMock()
+    client.get_playlist.return_value = {"trackCount": 1, "tracks": [_track()]}
+    client.get_watch_playlist.side_effect = RuntimeError("queue unavailable")
+    client.search.return_value = [_audio()]
+    provider._ytmusic = client
+
+    tracks = asyncio.run(provider.get_playlist_tracks(EDITORIAL))
+
+    assert [track.item_id for track in tracks] == ["audio000001"]
+    client.search.assert_called_once()
+
+
+def test_apply_watch_hint_keeps_existing_fields():
+    own = _audio("own00000001")
+    item = _track(counterpart=own)
+    hints = {item["videoId"]: _track(counterpart=_audio("other000001"), video_type=UGC)}
+
+    merged = ytm._apply_watch_hint(item, hints)
+
+    assert merged["counterpart"] is own
+    assert merged["videoType"] == OMV
+    assert ytm._apply_watch_hint(item, {}) is item
+
+
+def test_requests_not_tracks_are_bounded(provider):
+    """Verifications of several tracks share one request ceiling."""
+    client = MagicMock()
+    active = 0
+    maximum = 0
+    lock = threading.Lock()
+
+    def _watch(*args, **kwargs):
+        nonlocal active, maximum
+        with lock:
+            active += 1
+            maximum = max(maximum, active)
+        time.sleep(0.03)
+        with lock:
+            active -= 1
+        return {"tracks": []}
+
+    client.get_watch_playlist.side_effect = _watch
+    client.search.return_value = [
+        _audio(f"cand{i:07d}", video_type=None)
+        for i in range(ytm.AUDIO_REPLACEMENT_VERIFY_LIMIT)
+    ]
+    provider._ytmusic = client
+    items = [("watch", _track(f"video{i:06d}")) for i in range(6)]
+
+    assert asyncio.run(provider._resolve_preferred_audio_batch(items)) == []
+    # 6 tracks x 5 candidates = 30 lookups, never more than the ceiling at once.
+    assert maximum == ytm.AUDIO_REPLACEMENT_CONCURRENCY
+
+
+class _FakeCache:
+    def __init__(self):
+        self.store = {}
+
+    async def get(self, key, checksum=None, default=None, **kwargs):
+        value, stored_checksum = self.store.get(key, (default, None))
+        if checksum is not None and stored_checksum != checksum:
+            return default
+        return value
+
+    async def set(self, key, data, expiration=0, checksum=None, **kwargs):
+        self.store[key] = (data, checksum)
+
+
+def _with_cache(provider):
+    mass = MagicMock()
+    mass.cache = _FakeCache()
+    provider.mass = mass
+    provider.instance_id = "ytmusic_free--test"
+    return mass.cache
+
+
+def test_resolution_survives_a_restart_through_the_ma_cache(provider):
+    cache = _with_cache(provider)
+    client = MagicMock()
+    client.search.return_value = [_audio()]
+    provider._ytmusic = client
+
+    first = asyncio.run(provider._resolve_preferred_audio(_track()))
+    provider._audio_replacement_cache.clear()  # what a restart loses
+    second = asyncio.run(provider._resolve_preferred_audio(_track()))
+
+    assert first["videoId"] == second["videoId"] == "audio000001"
+    assert client.search.call_count == 1
+    assert len(cache.store) == 1
+
+
+def test_persisted_negative_is_honoured(provider):
+    cache = _with_cache(provider)
+    client = MagicMock()
+    client.search.return_value = []
+    provider._ytmusic = client
+
+    assert asyncio.run(provider._resolve_preferred_audio(_track())) is None
+    provider._audio_replacement_cache.clear()
+    assert asyncio.run(provider._resolve_preferred_audio(_track())) is None
+    assert client.search.call_count == 1
+    assert list(cache.store.values())[0][0] == {"atv": None}
+
+
+def test_errors_are_not_persisted(provider):
+    cache = _with_cache(provider)
+    client = MagicMock()
+    client.search.side_effect = RuntimeError("temporary")
+    provider._ytmusic = client
+
+    assert asyncio.run(provider._resolve_preferred_audio(_track())) is None
+    assert cache.store == {}
+
+
+def test_a_broken_ma_cache_never_blocks_resolution(provider):
+    mass = MagicMock()
+    mass.cache.get.side_effect = RuntimeError("db locked")
+    mass.cache.set.side_effect = RuntimeError("db locked")
+    provider.mass = mass
+    client = MagicMock()
+    client.search.return_value = [_audio()]
+    provider._ytmusic = client
+
+    resolved = asyncio.run(provider._resolve_preferred_audio(_track()))
+
+    assert resolved["videoId"] == "audio000001"

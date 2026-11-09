@@ -35,8 +35,10 @@ import re
 import time
 import unicodedata
 from collections import OrderedDict
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -335,8 +337,12 @@ VIDEO_TYPE_ATV = "MUSIC_VIDEO_TYPE_ATV"
 # Replacing a video with album audio may need one Songs search and several
 # exact-id watch lookups. Keep that work bounded: a personal mix can contain
 # more than a hundred entries, and firing every lookup at once is an easy way
-# to trip YouTube's rate limiting.
-AUDIO_REPLACEMENT_CONCURRENCY = 4
+# to trip YouTube's rate limiting. The bound applies to requests in flight, not
+# to tracks, so a track waiting on one slow search never idles a slot that its
+# neighbours could use. The resolver also runs those requests on its own
+# thread pool of the same size, so on a low-core host it neither starves nor is
+# starved by yt-dlp stream extraction in Music Assistant's shared executor.
+AUDIO_REPLACEMENT_CONCURRENCY = 8
 AUDIO_REPLACEMENT_SEARCH_LIMIT = 10
 AUDIO_REPLACEMENT_VERIFY_LIMIT = 5
 
@@ -346,6 +352,11 @@ AUDIO_REPLACEMENT_VERIFY_LIMIT = 5
 # from accumulating one entry for every radio track it has ever seen.
 AUDIO_REPLACEMENT_CACHE_TTL = 24 * 3600
 AUDIO_REPLACEMENT_CACHE_SIZE = 1000
+# Resolutions are also written to Music Assistant's cache so a restart or a
+# provider reload does not pay for every lookup again. Bump the version when
+# the resolution rules change, so results made under the old rules are
+# ignored rather than trusted.
+ATV_RESOLUTION_CACHE_VERSION = "1"
 
 # How much better a video has to match the query than the best catalog song
 # before it is ranked ahead of the songs, as a fraction of the query's tokens.
@@ -767,6 +778,26 @@ def _usable_audio_metadata(track_obj: dict[str, Any]) -> bool:
         and isinstance(track_obj.get("artists"), list)
         and track_obj["artists"]
     )
+
+
+def _apply_watch_hint(
+    track_obj: dict[str, Any], hints: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """Borrow the counterpart and type from the same-id watch-queue entry.
+
+    Only an entry with exactly the same video id is used, so this never
+    attaches another recording's audio. Fields already on the item win.
+    """
+    hint = hints.get(str(track_obj.get("videoId") or ""))
+    if not hint:
+        return track_obj
+    merged = dict(track_obj)
+    counterpart = hint.get("counterpart")
+    if not merged.get("counterpart") and isinstance(counterpart, dict):
+        merged["counterpart"] = counterpart
+    if not merged.get("videoType") and hint.get("videoType"):
+        merged["videoType"] = hint["videoType"]
+    return merged
 
 
 def _normalize_watch_track(track_obj: dict[str, Any]) -> dict[str, Any]:
@@ -1538,6 +1569,9 @@ class YoutubeMusicFreeProvider(MusicProvider):
         task = self._auth_notice_task
         if isinstance(task, asyncio.Task) and not task.done():
             task.cancel()
+        executor = self.__dict__.pop("_audio_replacement_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
         await super().unload(is_removed)
 
     async def _show_auth_notice_when_loaded(self) -> None:
@@ -1769,6 +1803,11 @@ class YoutubeMusicFreeProvider(MusicProvider):
         """Create this instance's bounded resolver state on the current loop."""
         if "_audio_replacement_cache" not in self.__dict__:
             self._audio_replacement_cache = OrderedDict()
+        if "_audio_replacement_executor" not in self.__dict__:
+            self._audio_replacement_executor = ThreadPoolExecutor(
+                max_workers=AUDIO_REPLACEMENT_CONCURRENCY,
+                thread_name_prefix="ytm-atv",
+            )
         loop = asyncio.get_running_loop()
         if self.__dict__.get("_audio_replacement_loop") is not loop:
             # Production uses one loop for the lifetime of an instance. The
@@ -1805,6 +1844,59 @@ class YoutubeMusicFreeProvider(MusicProvider):
         while len(self._audio_replacement_cache) > AUDIO_REPLACEMENT_CACHE_SIZE:
             self._audio_replacement_cache.popitem(last=False)
 
+    async def _atv_request(
+        self, func: Callable[..., Any], /, *args: Any, **kwargs: Any
+    ) -> Any:
+        """Run one blocking ytmusicapi call under the resolver's request bound."""
+        async with self._audio_replacement_semaphore:
+            return await asyncio.get_running_loop().run_in_executor(
+                self._audio_replacement_executor, partial(func, *args, **kwargs)
+            )
+
+    def _persisted_atv_key(self, video_id: str) -> str:
+        return f"{self.instance_id}.atv.{video_id}"
+
+    async def _read_persisted_atv(
+        self, video_id: str
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Return ``(hit, value)`` from Music Assistant's cache.
+
+        Stored wrapped as ``{"atv": value}`` so a remembered "no ATV" (``None``)
+        stays distinguishable from a cache miss. Any cache problem is a miss.
+        """
+        cache = getattr(getattr(self, "mass", None), "cache", None)
+        if cache is None:
+            return False, None
+        try:
+            stored = await cache.get(
+                self._persisted_atv_key(video_id),
+                checksum=ATV_RESOLUTION_CACHE_VERSION,
+                default=None,
+            )
+        except Exception as err:  # noqa: BLE001 - the cache is only a shortcut
+            self.logger.debug("ATV cache read failed for %s: %s", video_id, err)
+            return False, None
+        if not isinstance(stored, dict) or "atv" not in stored:
+            return False, None
+        value = stored["atv"]
+        if value is not None and not isinstance(value, dict):
+            return False, None
+        return True, value
+
+    async def _persist_atv(self, video_id: str, value: dict[str, Any] | None) -> None:
+        cache = getattr(getattr(self, "mass", None), "cache", None)
+        if cache is None:
+            return
+        try:
+            await cache.set(
+                self._persisted_atv_key(video_id),
+                {"atv": value},
+                expiration=AUDIO_REPLACEMENT_CACHE_TTL,
+                checksum=ATV_RESOLUTION_CACHE_VERSION,
+            )
+        except Exception as err:  # noqa: BLE001 - the cache is only a shortcut
+            self.logger.debug("ATV cache write failed for %s: %s", video_id, err)
+
     async def _verified_atv_candidate(
         self,
         candidate: dict[str, Any],
@@ -1831,7 +1923,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
             return None, False
 
         try:
-            watch_playlist = await asyncio.to_thread(
+            watch_playlist = await self._atv_request(
                 self._ytmusic.get_watch_playlist,
                 videoId=video_id,
                 limit=1,
@@ -1864,102 +1956,113 @@ class YoutubeMusicFreeProvider(MusicProvider):
         self, track_obj: dict[str, Any]
     ) -> tuple[dict[str, Any] | None, bool]:
         """Resolve one music item to ATV, returning ``(value, cacheable)``."""
-        async with self._audio_replacement_semaphore:
-            original = dict(track_obj)
-            original_id = str(original.get("videoId") or "")
-            had_error = False
+        original = dict(track_obj)
+        original_id = str(original.get("videoId") or "")
+        had_error = False
 
-            # An explicitly typed ATV is already the desired recording. A
-            # sparse one still needs same-id hydration before the parser can
-            # safely consume it.
-            if original.get("videoType") == VIDEO_TYPE_ATV:
-                verified, error = await self._verified_atv_candidate(
-                    original, allow_unavailable=True
-                )
-                return verified, verified is not None or not error
-
-            # Songs search results often omit videoType. Verify the original
-            # itself, otherwise an actual Art Track would be excluded from the
-            # fallback search merely because it has the same id. The original
-            # and its counterpart are independent lookups, so they run
-            # concurrently; gather preserves the submission order, so the
-            # original still wins when both verify.
-            checks = []
-            if not original.get("videoType"):
-                checks.append(
-                    self._verified_atv_candidate(original, allow_unavailable=True)
-                )
-            counterpart = original.get("counterpart")
-            if isinstance(counterpart, dict) and counterpart.get("videoId"):
-                checks.append(self._verified_atv_candidate(counterpart))
-            for verified, error in await asyncio.gather(*checks):
-                had_error |= error
-                if verified is not None:
-                    return verified, True
-
-            title = _audio_song_title(original.get("title") or "")
-            source_ids, source_names = _audio_artist_keys(original.get("artists"))
-            artists = original.get("artists") or []
-            first_artist = next(
-                (
-                    artist.get("name") or artist.get("artist")
-                    for artist in artists
-                    if isinstance(artist, dict)
-                    and (artist.get("name") or artist.get("artist"))
-                ),
-                "",
+        # An explicitly typed ATV is already the desired recording. A
+        # sparse one still needs same-id hydration before the parser can
+        # safely consume it.
+        if original.get("videoType") == VIDEO_TYPE_ATV:
+            verified, error = await self._verified_atv_candidate(
+                original, allow_unavailable=True
             )
-            if not title or not first_artist or not source_names:
-                return None, not had_error
+            return verified, verified is not None or not error
 
-            try:
-                candidates = await asyncio.to_thread(
-                    self._ytmusic.search,
-                    f"{first_artist} {title}".strip(),
-                    filter="songs",
-                    limit=AUDIO_REPLACEMENT_SEARCH_LIMIT,
-                )
-            except Exception as err:  # noqa: BLE001 - drop only this item
-                self.logger.debug("ATV search failed for %s: %s", original_id, err)
-                return None, False
+        # Songs search results often omit videoType. Verify the original
+        # itself, otherwise an actual Art Track would be excluded from the
+        # fallback search merely because it has the same id. The original
+        # and its counterpart are independent lookups, so they run
+        # concurrently; gather preserves the submission order, so the
+        # original still wins when both verify.
+        checks = []
+        if not original.get("videoType"):
+            checks.append(
+                self._verified_atv_candidate(original, allow_unavailable=True)
+            )
+        counterpart = original.get("counterpart")
+        if isinstance(counterpart, dict) and counterpart.get("videoId"):
+            checks.append(self._verified_atv_candidate(counterpart))
+        for verified, error in await asyncio.gather(*checks):
+            had_error |= error
+            if verified is not None:
+                return verified, True
 
-            eligible: list[dict[str, Any]] = []
-            title_key = _audio_text_key(title)
-            for candidate in (candidates or [])[:AUDIO_REPLACEMENT_SEARCH_LIMIT]:
-                if not isinstance(candidate, dict):
-                    continue
-                candidate_id = str(candidate.get("videoId") or "")
-                if (
-                    not candidate_id
-                    or candidate_id == original_id
-                    or candidate.get("isAvailable") is False
-                    or _audio_text_key(_audio_song_title(candidate.get("title") or ""))
-                    != title_key
-                ):
-                    continue
-                candidate_ids, candidate_names = _audio_artist_keys(
-                    candidate.get("artists")
-                )
-                if not (
-                    source_ids.intersection(candidate_ids)
-                    or source_names.intersection(candidate_names)
-                ):
-                    continue
-                eligible.append(candidate)
-                if len(eligible) >= AUDIO_REPLACEMENT_VERIFY_LIMIT:
-                    break
-
-            # Each verification costs at most one watch-queue read and the
-            # candidates are independent, so they run concurrently. gather
-            # preserves the search order, so the first verified candidate in
-            # that order still wins, exactly as the serial early-exit did.
-            for verified, error in await asyncio.gather(
-                *(self._verified_atv_candidate(candidate) for candidate in eligible)
-            ):
-                had_error |= error
-                if verified is not None:
-                    return verified, True
+        title = _audio_song_title(original.get("title") or "")
+        source_ids, source_names = _audio_artist_keys(original.get("artists"))
+        artists = original.get("artists") or []
+        first_artist = next(
+            (
+                artist.get("name") or artist.get("artist")
+                for artist in artists
+                if isinstance(artist, dict)
+                and (artist.get("name") or artist.get("artist"))
+            ),
+            "",
+        )
+        if not title or not first_artist or not source_names:
             return None, not had_error
+
+        try:
+            candidates = await self._atv_request(
+                self._ytmusic.search,
+                f"{first_artist} {title}".strip(),
+                filter="songs",
+                limit=AUDIO_REPLACEMENT_SEARCH_LIMIT,
+            )
+        except Exception as err:  # noqa: BLE001 - drop only this item
+            self.logger.debug("ATV search failed for %s: %s", original_id, err)
+            return None, False
+
+        eligible: list[dict[str, Any]] = []
+        title_key = _audio_text_key(title)
+        for candidate in (candidates or [])[:AUDIO_REPLACEMENT_SEARCH_LIMIT]:
+            if not isinstance(candidate, dict):
+                continue
+            candidate_id = str(candidate.get("videoId") or "")
+            if (
+                not candidate_id
+                or candidate_id == original_id
+                or candidate.get("isAvailable") is False
+                or _audio_text_key(_audio_song_title(candidate.get("title") or ""))
+                != title_key
+            ):
+                continue
+            candidate_ids, candidate_names = _audio_artist_keys(
+                candidate.get("artists")
+            )
+            if not (
+                source_ids.intersection(candidate_ids)
+                or source_names.intersection(candidate_names)
+            ):
+                continue
+            eligible.append(candidate)
+            if len(eligible) >= AUDIO_REPLACEMENT_VERIFY_LIMIT:
+                break
+
+        # Each verification costs at most one watch-queue read and the
+        # candidates are independent, so they run concurrently. gather
+        # preserves the search order, so the first verified candidate in
+        # that order still wins, exactly as the serial early-exit did.
+        for verified, error in await asyncio.gather(
+            *(self._verified_atv_candidate(candidate) for candidate in eligible)
+        ):
+            had_error |= error
+            if verified is not None:
+                return verified, True
+        return None, not had_error
+
+    async def _resolve_preferred_audio_persisted(
+        self, video_id: str, track_obj: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Consult Music Assistant's cache before resolving, and fill it after."""
+        hit, value = await self._read_persisted_atv(video_id)
+        if hit:
+            return value, True
+        resolved, cacheable = await self._resolve_preferred_audio_uncached(track_obj)
+        if cacheable:
+            await self._persist_atv(video_id, resolved)
+        return resolved, cacheable
 
     async def _resolve_preferred_audio(
         self, track_obj: dict[str, Any]
@@ -1986,7 +2089,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
         owner = task is None
         if task is None:
             task = asyncio.create_task(
-                self._resolve_preferred_audio_uncached(dict(track_obj))
+                self._resolve_preferred_audio_persisted(video_id, dict(track_obj))
             )
             self._audio_replacement_inflight[video_id] = task
         try:
@@ -2008,8 +2111,14 @@ class YoutubeMusicFreeProvider(MusicProvider):
         """Resolve and deduplicate raw items while retaining their source pass."""
         if not items:
             return []
+        started = time.monotonic()
         resolved = await asyncio.gather(
             *(self._resolve_preferred_audio(item) for _, item in items)
+        )
+        self.logger.debug(
+            "resolved %d items to official audio in %.2fs",
+            len(items),
+            time.monotonic() - started,
         )
         output: list[tuple[str, dict[str, Any]]] = []
         seen_ids: set[str] = set()
@@ -2814,9 +2923,18 @@ class YoutubeMusicFreeProvider(MusicProvider):
             if radio_tracks is not None:
                 return radio_tracks
         try:
-            playlist_obj = await asyncio.to_thread(
-                self._ytmusic.get_playlist, prov_playlist_id, limit=None
-            )
+            watch_hints: dict[str, dict[str, Any]] = {}
+            if prefer_atv:
+                playlist_obj, watch_hints = await asyncio.gather(
+                    asyncio.to_thread(
+                        self._ytmusic.get_playlist, prov_playlist_id, limit=None
+                    ),
+                    self._editorial_watch_hints(prov_playlist_id),
+                )
+            else:
+                playlist_obj = await asyncio.to_thread(
+                    self._ytmusic.get_playlist, prov_playlist_id, limit=None
+                )
             if not playlist_obj or "tracks" not in playlist_obj:
                 raise ValueError("No tracks in playlist response")
             tracks_raw = playlist_obj["tracks"] or []
@@ -2824,7 +2942,7 @@ class YoutubeMusicFreeProvider(MusicProvider):
             if prefer_atv:
                 resolved_raw = await self._resolve_preferred_audio_batch(
                     [
-                        ("editorial", track_obj)
+                        ("editorial", _apply_watch_hint(track_obj, watch_hints))
                         for track_obj in tracks_raw
                         if isinstance(track_obj, dict)
                     ]
@@ -2915,6 +3033,29 @@ class YoutubeMusicFreeProvider(MusicProvider):
                     prov_playlist_id, prefer_atv=True
                 )
             return await self._get_playlist_tracks_via_ytdlp(prov_playlist_id)
+
+    async def _editorial_watch_hints(self, playlist_id: str) -> dict[str, dict[str, Any]]:
+        """Map video id to its watch-queue entry for an editorial playlist.
+
+        ``get_playlist`` items carry no counterpart, so every music video would
+        otherwise need its own Songs search and verification. The watch queue
+        for the same playlist does carry them, for up to a queue's worth of
+        tracks, in a handful of requests. Any failure just means no hints.
+        """
+        try:
+            watch_playlist = await asyncio.to_thread(
+                self._ytmusic.get_watch_playlist,
+                playlistId=_strip_browse_prefix(playlist_id),
+                limit=RADIO_PLAYLIST_LIMIT,
+            )
+            hints: dict[str, dict[str, Any]] = {}
+            for item in (watch_playlist or {}).get("tracks") or []:
+                if isinstance(item, dict) and (video_id := item.get("videoId")):
+                    hints.setdefault(str(video_id), item)
+            return hints
+        except Exception as err:  # noqa: BLE001 - hints are only a shortcut
+            self.logger.debug("no watch hints for playlist %s: %s", playlist_id, err)
+            return {}
 
     @staticmethod
     def _parse_playlist_track_count(playlist_obj: dict) -> int | None:
